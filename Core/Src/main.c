@@ -36,20 +36,14 @@ typedef struct
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
-/* =========================
-   I2C ADDRESSES
-   ========================= */
-
+/* I2C addresses */
 #define ABP_ADDR_7BIT          0x28U
 #define ABP_ADDR_8BIT          (ABP_ADDR_7BIT << 1)
 
 #define MPLOW_ADDR_7BIT        0x59U
 #define MPLOW_ADDR_8BIT        (MPLOW_ADDR_7BIT << 1)
 
-/* =========================
-   ABP SENSOR CONSTANTS
-   ========================= */
-
+/* ABP pressure sensor constants */
 #define ABP_P_MIN_PSI          0.0f
 #define ABP_P_MAX_PSI          1.0f
 
@@ -58,10 +52,7 @@ typedef struct
 
 #define PSI_TO_PA              6894.76f
 
-/* =========================
-   mp-Lowdriver registers
-   ========================= */
-
+/* mp-Lowdriver registers */
 #define REG_STATUS             0x00U
 #define REG_CONFIG             0x01U
 #define REG_CONTROL            0x02U
@@ -70,43 +61,30 @@ typedef struct
 #define PAGE_CONTROL           0x00U
 #define PAGE_MEMORY            0x01U
 
-/* =========================
-   Timing
-   ========================= */
-
+/* Timing */
 #define LED_BLINK_MS           500U
 #define STATUS_PRINT_MS        2000U
 #define PRESSURE_SAMPLE_MS     100U
 #define BUTTON_DEBOUNCE_MS     250U
 
-/* =========================
-   Pump waveform parameters
-   ========================= */
-
+/* Pump waveform parameters */
 #define RUN_CYCLES             100U
 #define RUN_ENVELOPE           0x00U
 
-/* =========================
-   Pressure search settings
-   ========================= */
-
 /*
-  The search will skip map values lower than:
-  target pressure - SEARCH_MARGIN_PA
+  Pressure search settings
 
-  Example:
-  target = 800 Pa
-  margin = 200 Pa
-  search starts around settings expected to produce >= 600 Pa
+  MAP_PRESSURE_STEP_PA = approximate jump between tested map values.
+  Example: 67 Pa -> about 117 Pa threshold -> next available map point.
 */
-#define SEARCH_MARGIN_PA       200U
+#define MAP_PRESSURE_STEP_PA   50U
 
 /*
   After applying each pump setting:
   wait SETTLE_TIME_MS, then average AVG_SAMPLE_COUNT readings.
 */
-#define SETTLE_TIME_MS         3000U
-#define AVG_SAMPLE_COUNT       20U
+#define SETTLE_TIME_MS         200U
+#define AVG_SAMPLE_COUNT       8U
 #define AVG_SAMPLE_INTERVAL_MS 100U
 
 /*
@@ -155,15 +133,7 @@ static PumpSetting_t g_currentSetting = {0U, 0U, 0U, 0U, 0U, 0U};
 */
 static const uint16_t g_targetPressureTable[] =
 {
-  500U,
-  650U,
-  700U,
-  800U,
-  900U,
-  1000U,
-  1200U,
-  1500U,
-  2000U
+  800U, 1200U
 };
 
 #define TARGET_COUNT (sizeof(g_targetPressureTable) / sizeof(g_targetPressureTable[0]))
@@ -238,10 +208,7 @@ static void uart_printf(const char *fmt, ...)
   }
 }
 
-/* =========================
-   I2C Scanner
-   ========================= */
-
+/* I2C Scanner */
 static void I2C_ScanDevices(void)
 {
   char msg[80];
@@ -278,10 +245,7 @@ static void I2C_ScanDevices(void)
   uart_printf("================================\r\n");
 }
 
-/* =========================
-   ABP Pressure Sensor
-   ========================= */
-
+/* ABP Pressure Sensor */
 static void ABP_CheckSensor(void)
 {
   HAL_StatusTypeDef ret;
@@ -461,10 +425,7 @@ static void ABP_ReadPressureAndPrint(void)
               (unsigned)g_sensor_status);
 }
 
-/* =========================
-   mp-Lowdriver Functions
-   ========================= */
-
+/* mp-Lowdriver Functions */
 static HAL_StatusTypeDef mp_write_reg(uint8_t reg, uint8_t val)
 {
   return HAL_I2C_Mem_Write(&hi2c1,
@@ -590,10 +551,7 @@ static HAL_StatusTypeDef mp_lowdriver_init_sine_preset(uint8_t gainSel,
   return HAL_OK;
 }
 
-/* =========================
-   Pump Setting Helpers
-   ========================= */
-
+/* Pump Setting Helpers */
 static uint8_t calc_freq_byte(uint16_t freqHz)
 {
   uint16_t fb;
@@ -668,40 +626,28 @@ static PumpSetting_t pump_make_setting_from_map(uint16_t flatIndex)
   return setting;
 }
 
-/* =========================
-   Pressure Search Control
-   ========================= */
-
+/* Pressure Search Control */
 static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa)
 {
-  uint16_t thresholdPa;
-  uint8_t tested[PUMP_TOTAL_COUNT] = {0U};
-  uint16_t testedCount = 0U;
+  uint32_t nextMapPressurePa = 0U;
+  uint16_t attemptCount = 0U;
 
   uart_printf("\r\n[CTRL] Target pressure = %u Pa\r\n",
               (unsigned)targetPressurePa);
 
-  if (targetPressurePa > SEARCH_MARGIN_PA)
-  {
-    thresholdPa = targetPressurePa - SEARCH_MARGIN_PA;
-  }
-  else
-  {
-    thresholdPa = 0U;
-  }
+  uart_printf("[CTRL] Starting from lowest mapped setting.\r\n");
+  uart_printf("[CTRL] Map-pressure interval = about %u Pa\r\n",
+              (unsigned)MAP_PRESSURE_STEP_PA);
 
-  uart_printf("[CTRL] Skipping map values below %u Pa\r\n",
-              (unsigned)thresholdPa);
-
-  while (testedCount < PUMP_TOTAL_COUNT)
+  while (attemptCount < PUMP_TOTAL_COUNT)
   {
     uint16_t bestFlat = 0U;
     uint16_t bestMapPressure = 65535U;
     uint8_t found = 0U;
 
     /*
-      Find the untested candidate with the smallest expected pressure
-      that is still above the threshold.
+      Find the lowest map pressure that is at least nextMapPressurePa.
+      This creates approximate 50 Pa jumps through the pressure map.
     */
     for (uint16_t flat = 0U; flat < PUMP_TOTAL_COUNT; flat++)
     {
@@ -709,15 +655,8 @@ static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa)
       uint16_t col = flat % PUMP_HZ_COUNT;
       uint16_t mapPressure = g_pressureMapPa[row][col];
 
-      if (tested[flat])
+      if ((uint32_t)mapPressure < nextMapPressurePa)
       {
-        continue;
-      }
-
-      if (mapPressure < thresholdPa)
-      {
-        tested[flat] = 1U;
-        testedCount++;
         continue;
       }
 
@@ -734,12 +673,12 @@ static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa)
       break;
     }
 
-    tested[bestFlat] = 1U;
-    testedCount++;
+    attemptCount++;
 
     g_currentSetting = pump_make_setting_from_map(bestFlat);
 
-    uart_printf("\r\n[CTRL] Trying setting: %u Vpp, %u Hz, map=%u Pa, gain=%u, amp=%u, freqByte=%u\r\n",
+    uart_printf("\r\n[CTRL] Trying candidate %u: %u Vpp, %u Hz, map=%u Pa, gain=%u, amp=%u, freqByte=%u\r\n",
+                (unsigned)attemptCount,
                 (unsigned)g_currentSetting.targetVpp,
                 (unsigned)g_currentSetting.targetHz,
                 (unsigned)g_currentSetting.expectedPressurePa,
@@ -778,12 +717,20 @@ static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa)
       return HAL_ERROR;
     }
 
-    uart_printf("[CTRL] Measured average pressure = %ld Pa\r\n",
-                (long)avgPressurePa);
+    uart_printf("[CTRL] Target=%u Pa | Map=%u Pa | Measured=%ld Pa | Setting=%u Vpp, %u Hz\r\n",
+                (unsigned)targetPressurePa,
+                (unsigned)g_currentSetting.expectedPressurePa,
+                (long)avgPressurePa,
+                (unsigned)g_currentSetting.targetVpp,
+                (unsigned)g_currentSetting.targetHz);
 
+    /*
+      Stop at the first measured pressure that is above the target.
+      Since we move upward through the map, this should be slightly above.
+    */
     if (avgPressurePa >= targetPressurePa)
     {
-      uart_printf("[OK] Selected setting for target %u Pa:\r\n",
+      uart_printf("[OK] Selected setting for target %u Pa\r\n",
                   (unsigned)targetPressurePa);
 
       uart_printf("[OK] %u Vpp, %u Hz | map=%u Pa | measured=%ld Pa\r\n",
@@ -794,14 +741,29 @@ static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa)
 
       return HAL_OK;
     }
+
+    /*
+      Skip ahead by about 50 Pa in the map.
+      The next tested candidate will be the lowest available map pressure
+      greater than or equal to this threshold.
+    */
+    nextMapPressurePa = (uint32_t)bestMapPressure + (uint32_t)MAP_PRESSURE_STEP_PA;
+
+    uart_printf("[CTRL] Measured pressure still below target. Next map threshold = %lu Pa\r\n",
+                (unsigned long)nextMapPressurePa);
   }
 
-  uart_printf("[WARN] Target pressure %u Pa was not reached. Stopping pump.\r\n",
+  uart_printf("[WARN] Target pressure %u Pa was not reached. Pump stopped.\r\n",
               (unsigned)targetPressurePa);
 
   mp_lowdriver_stop();
   g_testRunning = 0U;
-  g_sequenceDone = 1U;
+
+  /*
+    Do not lock the sequence.
+    This allows you to press B1 again after fixing leaks or changing setup.
+  */
+  g_sequenceDone = 0U;
 
   return HAL_ERROR;
 }
@@ -818,13 +780,14 @@ static void handle_button_press(void)
   {
     uint16_t targetPressurePa = g_targetPressureTable[g_targetIndex];
 
+    g_currentTargetPressurePa = targetPressurePa;
+    g_currentTargetStep = g_targetIndex + 1U;
+
     uart_printf("\r\n[BTN] B1 pressed. Searching for target pressure %u Pa.\r\n",
                 (unsigned)targetPressurePa);
 
     if (pump_search_and_apply_target(targetPressurePa) == HAL_OK)
     {
-      g_currentTargetPressurePa = targetPressurePa;
-      g_currentTargetStep = g_targetIndex + 1U;
       g_targetIndex++;
 
       uart_printf("[BTN] Target pressure reached. Pump remains running.\r\n");
@@ -833,6 +796,7 @@ static void handle_button_press(void)
     else
     {
       uart_printf("[BTN] Failed to reach target pressure.\r\n");
+      uart_printf("[BTN] System is still ready. Press B1 to try again.\r\n");
     }
   }
   else
@@ -898,8 +862,11 @@ int main(void)
 
   uart_printf("\r\n[INFO] Target-pressure search ready.\r\n");
   uart_printf("[INFO] Target count: %u\r\n", (unsigned)TARGET_COUNT);
-  uart_printf("[INFO] Search margin: %u Pa\r\n", (unsigned)SEARCH_MARGIN_PA);
+  uart_printf("[INFO] Map-pressure step: %u Pa\r\n", (unsigned)MAP_PRESSURE_STEP_PA);
   uart_printf("[INFO] Settle time: %u ms\r\n", (unsigned)SETTLE_TIME_MS);
+  uart_printf("[INFO] Average samples: %u samples every %u ms\r\n",
+              (unsigned)AVG_SAMPLE_COUNT,
+              (unsigned)AVG_SAMPLE_INTERVAL_MS);
   uart_printf("[INFO] Press B1 / PC13 to search for the next target pressure.\r\n");
   uart_printf("[INFO] After the final target, press B1 again to stop.\r\n");
 
