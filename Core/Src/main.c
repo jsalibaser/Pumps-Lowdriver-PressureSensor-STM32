@@ -9,6 +9,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "pump_pressure_map.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -207,7 +208,7 @@ static HAL_StatusTypeDef mp_lowdriver_init_sine_preset(uint8_t gainSel,
 static HAL_StatusTypeDef mp_lowdriver_stop(void);
 
 /* Button sequence */
-static HAL_StatusTypeDef pump_apply_setting(uint16_t index);
+static HAL_StatusTypeDef pump_apply_setting_control(uint16_t pressure);
 static void handle_button_press(void);
 
 /* USER CODE END PFP */
@@ -559,17 +560,42 @@ static HAL_StatusTypeDef mp_lowdriver_init_sine_preset(uint8_t gainSel,
    Button Sequence
    ========================= */
 
-static HAL_StatusTypeDef pump_apply_setting(uint16_t index)
+
+
+
+static HAL_StatusTypeDef pump_apply_setting_control(uint16_t pressure)
 {
   HAL_StatusTypeDef st;
 
-  if (index >= SETTING_COUNT)
-  {
-    uart_printf("[ERR] Invalid setting index %u\r\n", (unsigned)index);
-    return HAL_ERROR;
-  }
+  int16_t index = 0;
 
   g_currentSetting = g_settingTable[index];
+
+  int32_t pressure_pa_int = (int32_t)(ABP_ReadPressureRawPa() * 1.0f);
+  while (pressure_pa_int <= pressure){
+	  st = mp_lowdriver_init_sine_preset(g_currentSetting.gainSel,
+	                                       g_currentSetting.amplitude,
+	                                       g_currentSetting.freqByte,
+	                                       RUN_CYCLES,
+	                                       RUN_ENVELOPE);
+
+	  if (st == HAL_OK){
+		  uart_printf("[OK] Setting applied\r\n");
+	  }
+	  else{
+		  uart_printf("[ERR] Failed to apply pump setting\r\n");
+	  }
+	  index++;
+	  g_currentSetting = g_settingTable[index];
+
+	  HAL_Delay(50);
+
+	  pressure_pa_int = (int32_t)(ABP_ReadPressureRawPa() * 1.0f);
+
+	  HAL_Delay(50);
+
+	  pressure_pa_int = (int32_t)(ABP_ReadPressureRawPa() * 1.0f);
+  }
 
   uart_printf("\r\n[SET] Applying setting %u/%u: %u Vpp, %u Hz, expected=%u Pa, gain=%u, amp=%u, freqByte=%u\r\n",
               (unsigned)(index + 1U),
@@ -581,27 +607,11 @@ static HAL_StatusTypeDef pump_apply_setting(uint16_t index)
               (unsigned)g_currentSetting.amplitude,
               (unsigned)g_currentSetting.freqByte);
 
-  st = mp_lowdriver_init_sine_preset(g_currentSetting.gainSel,
-                                     g_currentSetting.amplitude,
-                                     g_currentSetting.freqByte,
-                                     RUN_CYCLES,
-                                     RUN_ENVELOPE);
-
-  if (st == HAL_OK)
-  {
-    uart_printf("[OK] Setting applied\r\n");
-  }
-  else
-  {
-    uart_printf("[ERR] Failed to apply pump setting\r\n");
-  }
-
   return st;
 }
 
 static void handle_button_press(void)
 {
-  HAL_StatusTypeDef st;
 
   if (g_sequenceDone)
   {
@@ -613,28 +623,9 @@ static void handle_button_press(void)
   {
     uart_printf("[BTN] B1 pressed. Moving to next selected setting.\r\n");
 
-    st = pump_apply_setting(g_settingIndex);
+    pump_apply_setting_control(800);
 
-    if (st == HAL_OK)
-    {
-      g_testRunning = 1U;
 
-      uart_printf("[OK] Running setting %u/%u: %u Vpp, %u Hz, expected=%u Pa\r\n",
-                  (unsigned)(g_settingIndex + 1U),
-                  (unsigned)SETTING_COUNT,
-                  (unsigned)g_currentSetting.targetVpp,
-                  (unsigned)g_currentSetting.targetHz,
-                  (unsigned)g_currentSetting.actualPressurePa);
-
-      g_settingIndex++;
-    }
-    else
-    {
-      uart_printf("[ERR] Failed to apply setting. Stopping driver.\r\n");
-      mp_lowdriver_stop();
-      g_testRunning = 0U;
-      g_sequenceDone = 1U;
-    }
   }
   else
   {
