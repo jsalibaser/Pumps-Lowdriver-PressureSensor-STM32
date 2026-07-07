@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Combined ABP pressure sensor + BP7 mp-Lowdriver selected settings
+  * @brief          : Combined ABP pressure sensor + BP7 mp-Lowdriver pressure search
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -20,20 +20,17 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-typedef enum
-{
-  PUMP_MODE_SEQUENCE = 1,
-} PumpMode_t;
 
 typedef struct
 {
   uint16_t targetVpp;
   uint16_t targetHz;
-  uint16_t actualPressurePa;
+  uint16_t expectedPressurePa;
   uint8_t gainSel;
   uint8_t amplitude;
   uint8_t freqByte;
 } PumpSetting_t;
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -43,11 +40,9 @@ typedef struct
    I2C ADDRESSES
    ========================= */
 
-/* ABP pressure sensor */
 #define ABP_ADDR_7BIT          0x28U
 #define ABP_ADDR_8BIT          (ABP_ADDR_7BIT << 1)
 
-/* mp-Lowdriver */
 #define MPLOW_ADDR_7BIT        0x59U
 #define MPLOW_ADDR_8BIT        (MPLOW_ADDR_7BIT << 1)
 
@@ -84,9 +79,43 @@ typedef struct
 #define PRESSURE_SAMPLE_MS     100U
 #define BUTTON_DEBOUNCE_MS     250U
 
-/* Pump waveform parameters */
+/* =========================
+   Pump waveform parameters
+   ========================= */
+
 #define RUN_CYCLES             100U
 #define RUN_ENVELOPE           0x00U
+
+/* =========================
+   Pressure search settings
+   ========================= */
+
+/*
+  The search will skip map values lower than:
+  target pressure - SEARCH_MARGIN_PA
+
+  Example:
+  target = 800 Pa
+  margin = 200 Pa
+  search starts around settings expected to produce >= 600 Pa
+*/
+#define SEARCH_MARGIN_PA       200U
+
+/*
+  After applying each pump setting:
+  wait SETTLE_TIME_MS, then average AVG_SAMPLE_COUNT readings.
+*/
+#define SETTLE_TIME_MS         3000U
+#define AVG_SAMPLE_COUNT       20U
+#define AVG_SAMPLE_INTERVAL_MS 100U
+
+/*
+  Set to 1 to use startup zero-offset calibration.
+  Set to 0 if you want raw pressure only.
+*/
+#define USE_ZERO_OFFSET        1U
+
+#define PUMP_TOTAL_COUNT       (PUMP_VPP_COUNT * PUMP_HZ_COUNT)
 
 /* USER CODE END PD */
 
@@ -110,11 +139,8 @@ volatile uint16_t g_pressure_counts = 0;
 volatile uint8_t g_sensor_status = 0;
 volatile float g_pressure_offset_pa = 0.0f;
 
-/* Pump variables */
-static PumpMode_t g_pumpMode = PUMP_MODE_SEQUENCE;
-
+/* Pump state */
 static uint8_t g_testRunning = 0U;
-static uint16_t g_settingIndex = 0U;
 static uint8_t g_sequenceDone = 0U;
 
 static uint8_t g_buttonWasPressed = 0U;
@@ -123,57 +149,28 @@ static uint32_t g_lastButtonPressTime = 0U;
 static PumpSetting_t g_currentSetting = {0U, 0U, 0U, 0U, 0U, 0U};
 
 /*
-  Selected settings only.
-  Each B1 press moves to the next row.
-  After the final row, next B1 press stops the pump.
+  Target pressures.
+  Each B1 press moves to the next target.
+  After the final target, next B1 press stops the pump.
 */
-static const PumpSetting_t g_settingTable[] =
+static const uint16_t g_targetPressureTable[] =
 {
-  //{ 10U,  75U,  107U, 0U,  51U,  10U },
-  //{ 10U, 175U,  151U, 0U,  51U,  22U },
-  //{ 15U,  75U,  237U, 0U,  77U,  10U },
-  //{ 20U,  50U,  260U, 0U, 102U,   6U },
-  //{ 15U, 125U,  291U, 0U,  77U,  16U },
-  { 15U, 375U,  352U, 0U,  77U,  48U },
-  //{ 20U, 100U,  425U, 0U, 102U,  13U },
-  { 20U, 125U,  465U, 0U, 102U,  16U },
-  //{ 20U, 150U,  495U, 0U, 102U,  19U },
-  { 20U, 225U,  547U, 0U, 102U,  29U },
-  //{ 25U, 100U,  599U, 0U, 128U,  13U },
-  { 25U, 125U,  651U, 0U, 128U,  16U }, // 500 Pascals
-  //{ 25U, 150U,  695U, 0U, 128U,  19U },
-  { 25U, 200U,  754U, 0U, 128U,  26U },
-  //{ 25U, 275U,  798U, 0U, 128U,  35U },
-  { 30U, 125U,  840U, 0U, 153U,  16U }, //650 Pascals
-  { 30U, 150U,  898U, 0U, 153U,  19U }, //700 Pascals
-  //{ 50U,  50U,  957U, 0U, 255U,   6U }, //700 Pascals
-  { 30U, 225U, 1006U, 0U, 153U,  29U }, //820 Pascals
-  { 30U, 300U, 1055U, 0U, 153U,  38U }, //870 Pascals
-  { 30U, 400U, 1102U, 0U, 153U,  51U }, //920 Pascals
-  //{ 40U, 100U, 1137U, 0U, 204U,  13U }, //880 Pascals
-  //{ 35U, 200U, 1219U, 0U, 179U,  26U }, //990 Pascals
-  { 35U, 225U, 1254U, 0U, 179U,  29U }, //1020 Pascals
-  //{ 35U, 275U, 1304U, 0U, 179U,  35U },
-  { 35U, 350U, 1354U, 0U, 179U,  45U }, //1120 Pacals
-  //{ 35U, 400U, 1389U, 0U, 179U,  51U },
-  //{ 45U, 125U, 1452U, 0U, 230U,  16U },
-  //{ 40U, 225U, 1502U, 0U, 204U,  29U },
-  { 45U, 150U, 1553U, 0U, 230U,  19U }, //1250 Pascals
-  //{ 40U, 325U, 1608U, 0U, 204U,  41U },
-  { 50U, 125U, 1649U, 0U, 255U,  16U }, //1310 Pascals
-  { 45U, 200U, 1714U, 0U, 230U,  26U }, //1400 Pascals
-  { 45U, 225U, 1766U, 0U, 230U,  29U }, //1460 Pascals
-  //{ 45U, 250U, 1808U, 0U, 230U,  32U },
-  { 50U, 175U, 1853U, 0U, 255U,  22U },//1500 Pascals
-  //{ 45U, 325U, 1895U, 0U, 230U,  41U },
-  { 50U, 200U, 1951U, 0U, 255U,  26U },//1600 Pascals
-  //{ 45U, 400U, 1993U, 0U, 230U,  51U },
-  { 75U, 75U, 2106U, 1U, 190, 10U},//1650 Pascals
-  {70U, 100U, 2223U, 1U, 178U, 13U},//1770 Pascals
-  {55U, 300U, 2344U, 1U, 140U, 38U}//2000 Pascals
+  500U,
+  650U,
+  700U,
+  800U,
+  900U,
+  1000U,
+  1200U,
+  1500U,
+  2000U
 };
 
-#define SETTING_COUNT          (sizeof(g_settingTable) / sizeof(g_settingTable[0]))
+#define TARGET_COUNT (sizeof(g_targetPressureTable) / sizeof(g_targetPressureTable[0]))
+
+static uint16_t g_targetIndex = 0U;
+static uint16_t g_currentTargetStep = 0U;
+static uint16_t g_currentTargetPressurePa = 0U;
 
 /* USER CODE END PV */
 
@@ -192,6 +189,8 @@ static void I2C_ScanDevices(void);
 /* ABP pressure sensor */
 static void ABP_CheckSensor(void);
 static float ABP_ReadPressureRawPa(void);
+static int32_t ABP_ReadPressurePaInt(void);
+static int32_t ABP_ReadAveragePressurePa(void);
 static void ABP_CalibrateZeroOffset(void);
 static void ABP_ReadPressureAndPrint(void);
 
@@ -207,8 +206,13 @@ static HAL_StatusTypeDef mp_lowdriver_init_sine_preset(uint8_t gainSel,
                                                        uint8_t envelope);
 static HAL_StatusTypeDef mp_lowdriver_stop(void);
 
-/* Button sequence */
-static HAL_StatusTypeDef pump_apply_setting_control(uint16_t pressure);
+/* Pump setting helpers */
+static uint8_t calc_freq_byte(uint16_t freqHz);
+static void calc_vpp_gain_amp(uint16_t vpp, uint8_t *gainSel, uint8_t *amplitude);
+static PumpSetting_t pump_make_setting_from_map(uint16_t flatIndex);
+
+/* Pressure search */
+static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa);
 static void handle_button_press(void);
 
 /* USER CODE END PFP */
@@ -218,7 +222,7 @@ static void handle_button_press(void);
 
 static void uart_printf(const char *fmt, ...)
 {
-  char buf[240];
+  char buf[260];
   va_list args;
 
   va_start(args, fmt);
@@ -235,8 +239,9 @@ static void uart_printf(const char *fmt, ...)
 }
 
 /* =========================
-   I2C scanner
+   I2C Scanner
    ========================= */
+
 static void I2C_ScanDevices(void)
 {
   char msg[80];
@@ -336,60 +341,7 @@ static float ABP_ReadPressureRawPa(void)
   return pressure_pa;
 }
 
-static void ABP_CalibrateZeroOffset(void)
-{
-  float sum = 0.0f;
-  float raw_pa;
-  uint16_t valid_samples = 0;
-
-  uart_printf("\r\n[ABP] Calibrating zero offset...\r\n");
-  uart_printf("[ABP] Keep sensor/chip line open to atmosphere during calibration.\r\n");
-
-  HAL_Delay(1000);
-
-  for (uint8_t i = 0; i < 100; i++)
-  {
-    raw_pa = ABP_ReadPressureRawPa();
-
-    int32_t rawPa = (int32_t)(raw_pa * 1.0f);
-
-    uart_printf("[ABP] Pressure reading = %ld Pa\r\n", rawPa);
-
-    if (raw_pa > -100000.0f)
-    {
-      sum += raw_pa;
-      valid_samples++;
-    }
-
-    HAL_Delay(100);
-  }
-
-  if (valid_samples > 0)
-  {
-    g_pressure_offset_pa = sum / valid_samples;
-
-    g_pressure_offset_pa = 0.0f;
-
-    int32_t offset = (int32_t)(g_pressure_offset_pa * 1.0f);
-
-    uart_printf("[ABP] Zero offset = %ld Pa from %u samples\r\n",
-                offset,
-                valid_samples);
-
-    /*
-      Set this to 0 if you do not want offset correction.
-      Remove this line if you want to apply the calculated offset.
-    */
-    g_pressure_offset_pa = 0.0f;
-  }
-  else
-  {
-    g_pressure_offset_pa = 0.0f;
-    uart_printf("[ABP] Zero calibration failed. Offset set to 0 Pa.\r\n");
-  }
-}
-
-static void ABP_ReadPressureAndPrint(void)
+static int32_t ABP_ReadPressurePaInt(void)
 {
   float raw_pa;
   float pressure_pa;
@@ -398,8 +350,7 @@ static void ABP_ReadPressureAndPrint(void)
 
   if (raw_pa < -100000.0f)
   {
-    uart_printf("[ABP_ERR] Failed to read ABP sensor\r\n");
-    return;
+    return -1;
   }
 
   pressure_pa = raw_pa - g_pressure_offset_pa;
@@ -411,18 +362,101 @@ static void ABP_ReadPressureAndPrint(void)
 
   g_pressure_pa = pressure_pa;
 
-  int32_t pressure_pa_int = (int32_t)(pressure_pa * 1.0f);
+  return (int32_t)(pressure_pa * 1.0f);
+}
+
+static int32_t ABP_ReadAveragePressurePa(void)
+{
+  int32_t p;
+  int64_t sum = 0;
+  uint16_t valid = 0U;
+
+  for (uint16_t i = 0U; i < AVG_SAMPLE_COUNT; i++)
+  {
+    p = ABP_ReadPressurePaInt();
+
+    if (p >= 0)
+    {
+      sum += p;
+      valid++;
+    }
+
+    HAL_Delay(AVG_SAMPLE_INTERVAL_MS);
+  }
+
+  if (valid == 0U)
+  {
+    return -1;
+  }
+
+  return (int32_t)(sum / valid);
+}
+
+static void ABP_CalibrateZeroOffset(void)
+{
+  float sum = 0.0f;
+  float raw_pa;
+  uint16_t valid_samples = 0U;
+
+  uart_printf("\r\n[ABP] Calibrating zero offset...\r\n");
+  uart_printf("[ABP] Keep sensor line open to atmosphere during calibration.\r\n");
+
+  HAL_Delay(1000);
+
+  for (uint8_t i = 0U; i < 100U; i++)
+  {
+    raw_pa = ABP_ReadPressureRawPa();
+
+    if (raw_pa > -100000.0f)
+    {
+      sum += raw_pa;
+      valid_samples++;
+    }
+
+    HAL_Delay(20);
+  }
+
+  if (valid_samples > 0U)
+  {
+#if USE_ZERO_OFFSET
+    g_pressure_offset_pa = sum / valid_samples;
+#else
+    g_pressure_offset_pa = 0.0f;
+#endif
+
+    uart_printf("[ABP] Zero offset = %ld Pa from %u samples\r\n",
+                (long)((int32_t)g_pressure_offset_pa),
+                (unsigned)valid_samples);
+  }
+  else
+  {
+    g_pressure_offset_pa = 0.0f;
+    uart_printf("[ABP] Zero calibration failed. Offset set to 0 Pa.\r\n");
+  }
+}
+
+static void ABP_ReadPressureAndPrint(void)
+{
+  int32_t pressure_pa_int;
+
+  pressure_pa_int = ABP_ReadPressurePaInt();
+
+  if (pressure_pa_int < 0)
+  {
+    uart_printf("[ABP_ERR] Failed to read ABP sensor\r\n");
+    return;
+  }
 
   /*
     CSV output:
-    time_ms,setting_index,target_vpp,target_hz,pressure_pa,pressure_counts,status
+    time_ms,target_step,target_vpp,target_hz,pressure_pa,pressure_counts,status
   */
   uart_printf("%lu,%u,%u,%u,%ld,%u,%u\r\n",
               (uint32_t)HAL_GetTick(),
-              (unsigned)g_settingIndex,
+              (unsigned)g_currentTargetStep,
               (unsigned)g_currentSetting.targetVpp,
               (unsigned)g_currentSetting.targetHz,
-              pressure_pa_int,
+              (long)pressure_pa_int,
               (unsigned)g_pressure_counts,
               (unsigned)g_sensor_status);
 }
@@ -485,7 +519,7 @@ static HAL_StatusTypeDef mp_lowdriver_stop(void)
   st = mp_select_page(PAGE_CONTROL);
   if (st != HAL_OK) return st;
 
-  st = mp_write_reg(REG_CONTROL, 0x00U);  /* GO = 0 */
+  st = mp_write_reg(REG_CONTROL, 0x00U);
   if (st != HAL_OK) return st;
 
   return HAL_OK;
@@ -550,82 +584,256 @@ static HAL_StatusTypeDef mp_lowdriver_init_sine_preset(uint8_t gainSel,
   st = mp_select_page(PAGE_CONTROL);
   if (st != HAL_OK) return st;
 
-  st = mp_write_reg(REG_CONTROL, 0x01U);  /* GO = 1 */
+  st = mp_write_reg(REG_CONTROL, 0x01U);
   if (st != HAL_OK) return st;
 
   return HAL_OK;
 }
 
 /* =========================
-   Button Sequence
+   Pump Setting Helpers
    ========================= */
 
-
-
-
-static HAL_StatusTypeDef pump_apply_setting_control(uint16_t pressure)
+static uint8_t calc_freq_byte(uint16_t freqHz)
 {
-  HAL_StatusTypeDef st;
+  uint16_t fb;
 
-  int16_t index = 0;
+  fb = (uint16_t)(((uint32_t)freqHz * 51U + 200U) / 400U);
 
-  g_currentSetting = g_settingTable[index];
-
-  int32_t pressure_pa_int = (int32_t)(ABP_ReadPressureRawPa() * 1.0f);
-  while (pressure_pa_int <= pressure){
-	  st = mp_lowdriver_init_sine_preset(g_currentSetting.gainSel,
-	                                       g_currentSetting.amplitude,
-	                                       g_currentSetting.freqByte,
-	                                       RUN_CYCLES,
-	                                       RUN_ENVELOPE);
-
-	  if (st == HAL_OK){
-		  uart_printf("[OK] Setting applied\r\n");
-	  }
-	  else{
-		  uart_printf("[ERR] Failed to apply pump setting\r\n");
-	  }
-	  index++;
-	  g_currentSetting = g_settingTable[index];
-
-	  HAL_Delay(50);
-
-	  pressure_pa_int = (int32_t)(ABP_ReadPressureRawPa() * 1.0f);
-
-	  HAL_Delay(50);
-
-	  pressure_pa_int = (int32_t)(ABP_ReadPressureRawPa() * 1.0f);
+  if (fb < 1U)
+  {
+    fb = 1U;
   }
 
-  uart_printf("\r\n[SET] Applying setting %u/%u: %u Vpp, %u Hz, expected=%u Pa, gain=%u, amp=%u, freqByte=%u\r\n",
-              (unsigned)(index + 1U),
-              (unsigned)SETTING_COUNT,
-              (unsigned)g_currentSetting.targetVpp,
-              (unsigned)g_currentSetting.targetHz,
-              (unsigned)g_currentSetting.actualPressurePa,
-              (unsigned)g_currentSetting.gainSel,
-              (unsigned)g_currentSetting.amplitude,
-              (unsigned)g_currentSetting.freqByte);
+  if (fb > 255U)
+  {
+    fb = 255U;
+  }
 
-  return st;
+  return (uint8_t)fb;
+}
+
+static void calc_vpp_gain_amp(uint16_t vpp, uint8_t *gainSel, uint8_t *amplitude)
+{
+  uint32_t amp;
+
+  if (vpp <= 50U)
+  {
+    *gainSel = 0U;
+    amp = ((uint32_t)vpp * 255U + 25U) / 50U;
+  }
+  else if (vpp <= 100U)
+  {
+    *gainSel = 1U;
+    amp = ((uint32_t)vpp * 255U + 50U) / 100U;
+  }
+  else
+  {
+    *gainSel = 2U;
+    amp = ((uint32_t)vpp * 255U + 75U) / 150U;
+  }
+
+  if (amp < 1U)
+  {
+    amp = 1U;
+  }
+
+  if (amp > 255U)
+  {
+    amp = 255U;
+  }
+
+  *amplitude = (uint8_t)amp;
+}
+
+static PumpSetting_t pump_make_setting_from_map(uint16_t flatIndex)
+{
+  PumpSetting_t setting;
+  uint16_t row;
+  uint16_t col;
+
+  row = flatIndex / PUMP_HZ_COUNT;
+  col = flatIndex % PUMP_HZ_COUNT;
+
+  setting.targetVpp = g_vppValues[row];
+  setting.targetHz = g_hzValues[col];
+  setting.expectedPressurePa = g_pressureMapPa[row][col];
+
+  calc_vpp_gain_amp(setting.targetVpp,
+                    &setting.gainSel,
+                    &setting.amplitude);
+
+  setting.freqByte = calc_freq_byte(setting.targetHz);
+
+  return setting;
+}
+
+/* =========================
+   Pressure Search Control
+   ========================= */
+
+static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa)
+{
+  uint16_t thresholdPa;
+  uint8_t tested[PUMP_TOTAL_COUNT] = {0U};
+  uint16_t testedCount = 0U;
+
+  uart_printf("\r\n[CTRL] Target pressure = %u Pa\r\n",
+              (unsigned)targetPressurePa);
+
+  if (targetPressurePa > SEARCH_MARGIN_PA)
+  {
+    thresholdPa = targetPressurePa - SEARCH_MARGIN_PA;
+  }
+  else
+  {
+    thresholdPa = 0U;
+  }
+
+  uart_printf("[CTRL] Skipping map values below %u Pa\r\n",
+              (unsigned)thresholdPa);
+
+  while (testedCount < PUMP_TOTAL_COUNT)
+  {
+    uint16_t bestFlat = 0U;
+    uint16_t bestMapPressure = 65535U;
+    uint8_t found = 0U;
+
+    /*
+      Find the untested candidate with the smallest expected pressure
+      that is still above the threshold.
+    */
+    for (uint16_t flat = 0U; flat < PUMP_TOTAL_COUNT; flat++)
+    {
+      uint16_t row = flat / PUMP_HZ_COUNT;
+      uint16_t col = flat % PUMP_HZ_COUNT;
+      uint16_t mapPressure = g_pressureMapPa[row][col];
+
+      if (tested[flat])
+      {
+        continue;
+      }
+
+      if (mapPressure < thresholdPa)
+      {
+        tested[flat] = 1U;
+        testedCount++;
+        continue;
+      }
+
+      if (mapPressure < bestMapPressure)
+      {
+        bestMapPressure = mapPressure;
+        bestFlat = flat;
+        found = 1U;
+      }
+    }
+
+    if (!found)
+    {
+      break;
+    }
+
+    tested[bestFlat] = 1U;
+    testedCount++;
+
+    g_currentSetting = pump_make_setting_from_map(bestFlat);
+
+    uart_printf("\r\n[CTRL] Trying setting: %u Vpp, %u Hz, map=%u Pa, gain=%u, amp=%u, freqByte=%u\r\n",
+                (unsigned)g_currentSetting.targetVpp,
+                (unsigned)g_currentSetting.targetHz,
+                (unsigned)g_currentSetting.expectedPressurePa,
+                (unsigned)g_currentSetting.gainSel,
+                (unsigned)g_currentSetting.amplitude,
+                (unsigned)g_currentSetting.freqByte);
+
+    HAL_StatusTypeDef st = mp_lowdriver_init_sine_preset(g_currentSetting.gainSel,
+                                                         g_currentSetting.amplitude,
+                                                         g_currentSetting.freqByte,
+                                                         RUN_CYCLES,
+                                                         RUN_ENVELOPE);
+
+    if (st != HAL_OK)
+    {
+      uart_printf("[ERR] Failed to apply pump setting\r\n");
+      mp_lowdriver_stop();
+      g_testRunning = 0U;
+      return HAL_ERROR;
+    }
+
+    g_testRunning = 1U;
+
+    uart_printf("[CTRL] Settling for %u ms...\r\n",
+                (unsigned)SETTLE_TIME_MS);
+
+    HAL_Delay(SETTLE_TIME_MS);
+
+    int32_t avgPressurePa = ABP_ReadAveragePressurePa();
+
+    if (avgPressurePa < 0)
+    {
+      uart_printf("[ERR] Failed to read average pressure\r\n");
+      mp_lowdriver_stop();
+      g_testRunning = 0U;
+      return HAL_ERROR;
+    }
+
+    uart_printf("[CTRL] Measured average pressure = %ld Pa\r\n",
+                (long)avgPressurePa);
+
+    if (avgPressurePa >= targetPressurePa)
+    {
+      uart_printf("[OK] Selected setting for target %u Pa:\r\n",
+                  (unsigned)targetPressurePa);
+
+      uart_printf("[OK] %u Vpp, %u Hz | map=%u Pa | measured=%ld Pa\r\n",
+                  (unsigned)g_currentSetting.targetVpp,
+                  (unsigned)g_currentSetting.targetHz,
+                  (unsigned)g_currentSetting.expectedPressurePa,
+                  (long)avgPressurePa);
+
+      return HAL_OK;
+    }
+  }
+
+  uart_printf("[WARN] Target pressure %u Pa was not reached. Stopping pump.\r\n",
+              (unsigned)targetPressurePa);
+
+  mp_lowdriver_stop();
+  g_testRunning = 0U;
+  g_sequenceDone = 1U;
+
+  return HAL_ERROR;
 }
 
 static void handle_button_press(void)
 {
-
   if (g_sequenceDone)
   {
     uart_printf("[BTN] Sequence already done. Driver is stopped.\r\n");
     return;
   }
 
-  if (g_settingIndex < SETTING_COUNT)
+  if (g_targetIndex < TARGET_COUNT)
   {
-    uart_printf("[BTN] B1 pressed. Moving to next selected setting.\r\n");
+    uint16_t targetPressurePa = g_targetPressureTable[g_targetIndex];
 
-    pump_apply_setting_control(800);
+    uart_printf("\r\n[BTN] B1 pressed. Searching for target pressure %u Pa.\r\n",
+                (unsigned)targetPressurePa);
 
+    if (pump_search_and_apply_target(targetPressurePa) == HAL_OK)
+    {
+      g_currentTargetPressurePa = targetPressurePa;
+      g_currentTargetStep = g_targetIndex + 1U;
+      g_targetIndex++;
 
+      uart_printf("[BTN] Target pressure reached. Pump remains running.\r\n");
+      uart_printf("[BTN] Next button press will search for the next target.\r\n");
+    }
+    else
+    {
+      uart_printf("[BTN] Failed to reach target pressure.\r\n");
+    }
   }
   else
   {
@@ -638,7 +846,9 @@ static void handle_button_press(void)
 
     g_currentSetting.targetVpp = 0U;
     g_currentSetting.targetHz = 0U;
-    g_currentSetting.actualPressurePa = 0U;
+    g_currentSetting.expectedPressurePa = 0U;
+    g_currentTargetPressurePa = 0U;
+    g_currentTargetStep = 0U;
 
     uart_printf("[OK] Sequence complete. Driver stopped.\r\n");
   }
@@ -661,7 +871,7 @@ int main(void)
   HAL_Delay(500);
 
   uart_printf("\r\nSystem started.\r\n");
-  uart_printf("Combined ABP pressure sensor + BP7 selected settings\r\n");
+  uart_printf("ABP pressure sensor + BP7 target-pressure search\r\n");
 
   I2C_ScanDevices();
 
@@ -684,18 +894,21 @@ int main(void)
   }
 
   uart_printf("\r\nCSV format:\r\n");
-  uart_printf("time_ms,setting_index,target_vpp,target_hz,pressure_pa,pressure_counts,status\r\n");
+  uart_printf("time_ms,target_step,target_vpp,target_hz,pressure_pa,pressure_counts,status\r\n");
 
-  uart_printf("\r\n[INFO] Selected setting sequence ready.\r\n");
-  uart_printf("[INFO] Total settings: %u\r\n", (unsigned)SETTING_COUNT);
-  uart_printf("[INFO] Press B1 / PC13 to move to the next setting.\r\n");
-  uart_printf("[INFO] After the final setting, press B1 again to stop.\r\n");
+  uart_printf("\r\n[INFO] Target-pressure search ready.\r\n");
+  uart_printf("[INFO] Target count: %u\r\n", (unsigned)TARGET_COUNT);
+  uart_printf("[INFO] Search margin: %u Pa\r\n", (unsigned)SEARCH_MARGIN_PA);
+  uart_printf("[INFO] Settle time: %u ms\r\n", (unsigned)SETTLE_TIME_MS);
+  uart_printf("[INFO] Press B1 / PC13 to search for the next target pressure.\r\n");
+  uart_printf("[INFO] After the final target, press B1 again to stop.\r\n");
 
-  g_pumpMode = PUMP_MODE_SEQUENCE;
   g_testRunning = 0U;
-  g_settingIndex = 0U;
   g_sequenceDone = 0U;
   g_buttonWasPressed = 0U;
+  g_targetIndex = 0U;
+  g_currentTargetStep = 0U;
+  g_currentTargetPressurePa = 0U;
 
   /* USER CODE END 2 */
 
@@ -751,26 +964,20 @@ int main(void)
     /* Periodic status print */
     if ((now - t_status) >= STATUS_PRINT_MS)
     {
-      uint8_t sr = 0;
+      uint8_t sr = 0U;
       t_status = now;
 
       if (mp_read_reg(REG_STATUS, &sr) == HAL_OK)
       {
         if (g_testRunning)
         {
-          uint16_t currentIndex = 0U;
-
-          if (g_settingIndex > 0U)
-          {
-            currentIndex = g_settingIndex - 1U;
-          }
-
-          uart_printf("[STAT] RUNNING setting=%u/%u target=%u Vpp freq=%u Hz expected=%u Pa STATUS=0x%02X\r\n",
-                      (unsigned)(currentIndex + 1U),
-                      (unsigned)SETTING_COUNT,
+          uart_printf("[STAT] RUNNING target_step=%u/%u target_pressure=%u Pa setting=%u Vpp, %u Hz map=%u Pa STATUS=0x%02X\r\n",
+                      (unsigned)g_currentTargetStep,
+                      (unsigned)TARGET_COUNT,
+                      (unsigned)g_currentTargetPressurePa,
                       (unsigned)g_currentSetting.targetVpp,
                       (unsigned)g_currentSetting.targetHz,
-                      (unsigned)g_currentSetting.actualPressurePa,
+                      (unsigned)g_currentSetting.expectedPressurePa,
                       (unsigned)sr);
         }
         else if (g_sequenceDone)
@@ -780,9 +987,9 @@ int main(void)
         }
         else
         {
-          uart_printf("[STAT] WAITING FOR BUTTON next=%u/%u STATUS=0x%02X\r\n",
-                      (unsigned)(g_settingIndex + 1U),
-                      (unsigned)SETTING_COUNT,
+          uart_printf("[STAT] WAITING FOR BUTTON next_target=%u/%u STATUS=0x%02X\r\n",
+                      (unsigned)(g_targetIndex + 1U),
+                      (unsigned)TARGET_COUNT,
                       (unsigned)sr);
         }
       }
