@@ -127,13 +127,26 @@ static uint32_t g_lastButtonPressTime = 0U;
 static PumpSetting_t g_currentSetting = {0U, 0U, 0U, 0U, 0U, 0U};
 
 /*
+  These remember the last successfully selected map point.
+
+  Example behavior:
+  - First B1 press for 300 Pa starts from the lowest mapped setting.
+  - If 300 Pa is reached at a certain map point, that point is saved.
+  - Next B1 press for 400 Pa starts searching from that saved point upward.
+  - Next B1 press for 500 Pa starts from the 400 Pa selected point upward.
+*/
+static uint8_t g_haveLastSelectedMapPoint = 0U;
+static uint16_t g_lastSelectedFlatIndex = 0U;
+static uint16_t g_lastSelectedMapPressurePa = 0U;
+
+/*
   Target pressures.
   Each B1 press moves to the next target.
   After the final target, next B1 press stops the pump.
 */
 static const uint16_t g_targetPressureTable[] =
 {
-  800U, 1200U
+  270U, 370U, 470U, 570U, 670U, 770U, 870U, 970U, 1070U, 1170U
 };
 
 #define TARGET_COUNT (sizeof(g_targetPressureTable) / sizeof(g_targetPressureTable[0]))
@@ -567,7 +580,6 @@ static uint8_t calc_freq_byte(uint16_t freqHz)
   {
     fb = 255U;
   }
-
   return (uint8_t)fb;
 }
 
@@ -632,10 +644,38 @@ static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa)
   uint32_t nextMapPressurePa = 0U;
   uint16_t attemptCount = 0U;
 
+  /*
+    IMPORTANT:
+    Do not restart from the lowest setting after every target.
+
+    If a previous target was already reached, start the next search from
+    the previously selected mapped pressure. This makes the 400 Pa search
+    continue from the final 300 Pa setting, the 500 Pa search continue from
+    the final 400 Pa setting, and so on.
+  */
+  if (g_haveLastSelectedMapPoint != 0U)
+  {
+    nextMapPressurePa = (uint32_t)g_lastSelectedMapPressurePa;
+  }
+  else
+  {
+    nextMapPressurePa = 0U;
+  }
+
   uart_printf("\r\n[CTRL] Target pressure = %u Pa\r\n",
               (unsigned)targetPressurePa);
 
-  uart_printf("[CTRL] Starting from lowest mapped setting.\r\n");
+  if (g_haveLastSelectedMapPoint != 0U)
+  {
+    uart_printf("[CTRL] Starting from previous selected map point: flat=%u, map=%u Pa.\r\n",
+                (unsigned)g_lastSelectedFlatIndex,
+                (unsigned)g_lastSelectedMapPressurePa);
+  }
+  else
+  {
+    uart_printf("[CTRL] Starting from lowest mapped setting.\r\n");
+  }
+
   uart_printf("[CTRL] Map-pressure interval = about %u Pa\r\n",
               (unsigned)MAP_PRESSURE_STEP_PA);
 
@@ -739,6 +779,15 @@ static HAL_StatusTypeDef pump_search_and_apply_target(uint16_t targetPressurePa)
                   (unsigned)g_currentSetting.expectedPressurePa,
                   (long)avgPressurePa);
 
+      /*
+        Save this successful map point.
+        The next target search will begin from this point upward instead
+        of restarting from the lowest mapped pressure.
+      */
+      g_lastSelectedFlatIndex = bestFlat;
+      g_lastSelectedMapPressurePa = bestMapPressure;
+      g_haveLastSelectedMapPoint = 1U;
+
       return HAL_OK;
     }
 
@@ -813,6 +862,9 @@ static void handle_button_press(void)
     g_currentSetting.expectedPressurePa = 0U;
     g_currentTargetPressurePa = 0U;
     g_currentTargetStep = 0U;
+    g_haveLastSelectedMapPoint = 0U;
+    g_lastSelectedFlatIndex = 0U;
+    g_lastSelectedMapPressurePa = 0U;
 
     uart_printf("[OK] Sequence complete. Driver stopped.\r\n");
   }
@@ -876,6 +928,9 @@ int main(void)
   g_targetIndex = 0U;
   g_currentTargetStep = 0U;
   g_currentTargetPressurePa = 0U;
+  g_haveLastSelectedMapPoint = 0U;
+  g_lastSelectedFlatIndex = 0U;
+  g_lastSelectedMapPressurePa = 0U;
 
   /* USER CODE END 2 */
 
