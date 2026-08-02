@@ -53,6 +53,7 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
+void uart_printf(const char *fmt, ...);
 
 /* USER CODE END EFP */
 
